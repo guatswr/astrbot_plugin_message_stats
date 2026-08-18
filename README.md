@@ -63,7 +63,7 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 - `#删除发言榜定时群组 [群号]` - 删除定时推送群组
 - `#启用发言榜定时` - 启用定时推送
 - `#禁用发言榜定时` - 禁用定时推送
-- `#设置发言榜定时类型 [类型]` - 设置定时推送类型
+- `#设置发言榜定时类型 [类型]` - 设置定时推送类型（如 `昨日榜`，用于第二天定时推送前一天的数据）
 
 ### 使用示例
 
@@ -92,6 +92,14 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 定时推送时间已设置为 20:00
 ```
 
+例如，每天早上 09:00 推送前一天的发言榜：
+
+```
+#设置发言榜定时类型 昨日榜
+#设置发言榜定时时间 09:00
+#启用发言榜定时
+```
+
 ## ⚙️ 配置说明
 
 ### 插件配置
@@ -109,7 +117,7 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 | `timer_enabled` | bool | `false` | 是否启用定时推送排行榜功能 |
 | `timer_push_time` | string | `09:00` | 定时推送时间（支持 HH:MM 或 cron 格式） |
 | `timer_target_groups` | list | `[]` | 定时推送目标群组ID列表（支持群号或 unified_msg_origin 格式） |
-| `timer_rank_type` | string | `daily` | 定时推送排行榜类型：`daily`/`total`/`weekly`/`monthly`/`yearly`/`lastyear` |
+| `timer_rank_type` | string | `daily` | 定时推送排行榜类型：`daily`/`yesterday`/`total`/`weekly`/`monthly`/`yearly`/`lastyear`；`yesterday` 表示在执行日推送前一天的数据 |
 | `milestone_enabled` | bool | `false` | 发言里程碑推送，用户发言达到里程碑次数时自动推送排行榜 |
 | `milestone_targets` | list | `[666, 1000, 2333, 5000, 6666, 10000, 23333]` | 触发推送的发言次数里程碑列表 |
 | `blocked_users` | list | `[]` | 屏蔽用户列表 |

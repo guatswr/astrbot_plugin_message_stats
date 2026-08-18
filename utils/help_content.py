@@ -146,7 +146,7 @@ HELP_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "cmd": "设置发言榜定时类型",
-                "args": "[日榜/周榜/月榜]",
+                "args": "[今日榜/昨日榜/周榜/月榜/年榜/总榜]",
                 "desc": "设置推送的榜单类型",
                 "admin": True,
             },
