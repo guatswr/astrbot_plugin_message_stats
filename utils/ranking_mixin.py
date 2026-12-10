@@ -28,6 +28,9 @@ CUSTOM_DATE_RANK_MESSAGE_PATTERN = re.compile(
     rf"^(?:[#＃/／]\s*)?{CUSTOM_RANK_PERIOD_PATTERN}\s*发言榜$"
 )
 
+# PDF 文件名非法字符：Windows/通用文件系统保留字符 + 方括号装饰 + 控制字符
+_PDF_FILENAME_INVALID_CHARS = re.compile(r'[\[\]<>:"/\\|?*\x00-\x1f]')
+
 
 class RankingMixin:
     """排行榜数据准备、输出调度、文字格式化和 T2I 能力。"""
@@ -179,6 +182,10 @@ class RankingMixin:
             if render_mode == 'text':
                 async for result in self._render_rank_as_text(event, filtered_data, group_info, title, config):
                     yield result
+            elif render_mode == 'pdf':
+                # PDF 模式：复用图片版 HTML 渲染成 PDF 文件发送，失败自动降级图片/文字
+                async for result in self._render_rank_as_pdf(event, filtered_data, group_info, title, current_user_id, config, token_usage_info, titles_map):
+                    yield result
             else:
                 # playwright 或 t2i 都走图片渲染（playwright 失败自动降级 t2i）
                 async for result in self._render_rank_as_image(event, filtered_data, group_info, title, current_user_id, config, token_usage_info, titles_map):
@@ -261,6 +268,7 @@ class RankingMixin:
 
         # 对数据进行排序
         filtered_data = sorted(filtered_data_with_values, key=lambda x: x[1], reverse=True)
+        self._apply_rank_trend_labels(group_data, filtered_data, rank_type, custom_period)
 
         # 获取配置
         config = self.plugin_config
@@ -280,6 +288,166 @@ class RankingMixin:
         group_info.group_name = group_name
 
         return group_id, current_user_id, filtered_data, config, title, group_info
+
+    def _apply_rank_trend_labels(
+        self,
+        group_data: List[UserData],
+        filtered_data: List[tuple],
+        rank_type: Optional[RankType],
+        custom_period: Optional[tuple[date, date]] = None,
+    ) -> None:
+        """为排行榜用户填充跨周期趋势展示字段。"""
+        for user in group_data:
+            user.display_trend_label = None
+            user.display_trend_type = None
+
+        if not filtered_data or not getattr(self.plugin_config, "rank_trend_enabled", True):
+            return
+
+        if rank_type == RankType.TOTAL and custom_period is None:
+            trend_days = getattr(self.plugin_config, "rank_trend_days", 7)
+            try:
+                trend_days = max(2, min(30, int(trend_days)))
+            except (TypeError, ValueError):
+                trend_days = 7
+            self._apply_total_rank_trends(filtered_data, trend_days=trend_days)
+            return
+
+        if custom_period:
+            start_date, end_date = custom_period
+        elif rank_type is not None:
+            start_date, end_date, _ = self._get_time_period_for_rank_type(rank_type)
+        else:
+            return
+
+        if not start_date or not end_date:
+            return
+
+        comparison_label = self._get_trend_comparison_label(
+            rank_type,
+            custom_period,
+        )
+        previous_start, previous_end = self._get_previous_period_range(start_date, end_date)
+        previous_rank = self._calculate_period_rank_sync(group_data, previous_start, previous_end)
+        previous_rank = sorted(previous_rank, key=lambda x: x[1], reverse=True)
+        previous_counts = {user.user_id: count for user, count in previous_rank}
+        previous_ranks = {user.user_id: index + 1 for index, (user, _) in enumerate(previous_rank)}
+
+        for index, (user, current_count) in enumerate(filtered_data):
+            previous_count = previous_counts.get(user.user_id, 0)
+            if previous_count <= 0:
+                user.display_trend_label = f"相比{comparison_label}新上榜"
+                user.display_trend_type = "new"
+                continue
+
+            count_label, trend_type = self._format_count_delta_label(
+                current_count,
+                previous_count,
+                comparison_label,
+            )
+            rank_label = self._format_rank_delta_label(
+                index + 1,
+                previous_ranks.get(user.user_id),
+            )
+            user.display_trend_label = " · ".join(
+                part for part in (count_label, rank_label) if part
+            )
+            user.display_trend_type = trend_type
+
+    @staticmethod
+    def _get_trend_comparison_label(
+        rank_type: Optional[RankType],
+        custom_period: Optional[tuple[date, date]],
+    ) -> str:
+        if custom_period:
+            return "上一周期"
+
+        return {
+            RankType.DAILY: "昨天",
+            RankType.YESTERDAY: "前天",
+            RankType.WEEKLY: "上周",
+            RankType.MONTHLY: "上月",
+            RankType.YEARLY: "去年",
+            RankType.LAST_YEAR: "前年",
+        }.get(rank_type, "上一周期")
+
+    @staticmethod
+    def _get_previous_period_range(start_date: date, end_date: date) -> tuple[date, date]:
+        period_days = (end_date - start_date).days + 1
+        previous_end = start_date - timedelta(days=1)
+        previous_start = previous_end - timedelta(days=period_days - 1)
+        return previous_start, previous_end
+
+    def _calculate_period_rank_sync(self, group_data: List[UserData], start_date: date, end_date: date) -> List[tuple]:
+        ranked = []
+        for user in group_data:
+            if self._is_blocked_user(user.user_id):
+                continue
+            count = user.get_message_count_in_period(start_date, end_date)
+            if count > 0:
+                ranked.append((user, count))
+        return ranked
+
+    @staticmethod
+    def _format_count_delta_label(
+        current_count: int,
+        previous_count: int,
+        comparison_label: str = "上一周期",
+    ) -> tuple[str, str]:
+        delta = current_count - previous_count
+        if delta == 0:
+            return f"相比{comparison_label}持平", "flat"
+
+        percent = round(abs(delta) / previous_count * 100)
+        if delta > 0:
+            return f"相比{comparison_label}增长{percent}%", "up"
+        return f"相比{comparison_label}下降{percent}%", "down"
+
+    @staticmethod
+    def _format_rank_delta_label(current_rank: int, previous_rank: Optional[int]) -> str:
+        if not previous_rank:
+            return ""
+
+        delta = previous_rank - current_rank
+        if delta > 0:
+            return f"名次上升{delta}位"
+        if delta < 0:
+            return f"名次下降{abs(delta)}位"
+        return "名次不变"
+
+    def _apply_total_rank_trends(self, filtered_data: List[tuple], trend_days: int = 7) -> None:
+        today = date.today()
+        for user, _ in filtered_data:
+            daily_counts = []
+            for offset in range(trend_days - 1, -1, -1):
+                day = today - timedelta(days=offset)
+                daily_counts.append(user.get_message_count_in_period(day, day))
+
+            trend_type = self._classify_recent_activity_trend(daily_counts)
+            user.display_trend_type = trend_type
+            user.display_trend_label = {
+                "up": "近期趋势：上升",
+                "down": "近期趋势：下降",
+                "flat": "近期趋势：平稳",
+            }.get(trend_type)
+
+    @staticmethod
+    def _classify_recent_activity_trend(daily_counts: List[int]) -> str:
+        if len(daily_counts) < 2 or sum(daily_counts) == 0:
+            return "flat"
+
+        midpoint = len(daily_counts) // 2
+        early = daily_counts[:midpoint]
+        recent = daily_counts[-midpoint:]
+        early_avg = sum(early) / len(early)
+        recent_avg = sum(recent) / len(recent)
+        threshold = max(1.0, (sum(daily_counts) / len(daily_counts)) * 0.2)
+
+        if recent_avg - early_avg > threshold:
+            return "up"
+        if early_avg - recent_avg > threshold:
+            return "down"
+        return "flat"
 
     def _parse_custom_rank_period(self, query: str) -> tuple[date, date]:
         """解析单日或日期区间排行榜查询。"""
@@ -458,6 +626,90 @@ class RankingMixin:
         finally:
             pass
 
+    async def _render_rank_as_pdf(self, event: AstrMessageEvent, filtered_data: List[tuple],
+                                  group_info: GroupInfo, title: str, current_user_id: str, config: PluginConfig,
+                                  llm_token_usage: Dict[str, int] = None,
+                                  titles_map: Optional[Dict[str, str]] = None):
+        """渲染排行榜为 PDF 文件模式
+
+        复用图片版 HTML 生成矢量 PDF（外观与图片一致），通过 File 组件作为文件发送。
+        生成或发送失败时都会自动降级到图片模式（其内部含 playwright→t2i→文字 的完整降级链）。
+
+        跨容器部署注意：OneBot(aiocqhttp/napcat) 常与 AstrBot 分处不同容器，File 会被框架
+        转成本地路径 / `file://` URI 交给 napcat，napcat 读不到 → 报 retcode 1200「路径不存在」。
+        框架的标准解法是配置 `callback_api_base`（填 napcat 能访问到的地址），此时 File 会被
+        自动注册成 http 链接下发。这里通过 `await event.send(...)` 主动发送并捕获平台异常，
+        发送失败时自动改发图片（图片走 base64，天然跨容器），并提示用户配置 callback_api_base。
+        """
+        # 提取用户数据并应用人数限制（与图片模式一致）
+        limited_data = filtered_data[:config.rand]
+        users_for_pdf = []
+        for user_data, count in limited_data:
+            # 设置 display_total 属性（时间段内的发言数）
+            user_data.display_total = count
+            users_for_pdf.append(user_data)
+
+        # 图片生成器不可用：直接降级文字
+        if not self.image_generator:
+            text_msg = self._generate_text_message(filtered_data, group_info, title, config)
+            yield event.plain_result(text_msg)
+            return
+
+        pdf_path = None
+        try:
+            pdf_path = await self.image_generator.generate_rank_pdf(
+                users_for_pdf, group_info, title, current_user_id, llm_token_usage, titles_map
+            )
+        except ImageGenerationError as e:
+            self.logger.warning(f"PDF 渲染失败，降级为图片/文字: {e}")
+        except Exception as e:
+            self.logger.warning(f"PDF 渲染异常，降级为图片/文字: {type(e).__name__}: {e}")
+
+        # 生成成功：用 File 组件发送 PDF 文件
+        if pdf_path and os.path.exists(pdf_path):
+            from astrbot.core.message.components import File
+            filename = self._build_pdf_filename(title)
+            try:
+                # 主动 await event.send()（而非 yield），以便捕获平台发送异常并降级；
+                # 分离部署未配置 callback_api_base 时，napcat 读不到本地路径会抛 ActionFailed。
+                await event.send(event.chain_result([File(name=filename, file=str(pdf_path))]))
+                self._schedule_file_cleanup(str(pdf_path))
+                return
+            except Exception as e:
+                self._schedule_file_cleanup(str(pdf_path))
+                self.logger.warning(
+                    f"PDF 文件发送失败，降级为图片: {type(e).__name__}: {e}"
+                )
+                yield event.plain_result(
+                    "⚠️ PDF 发送失败，已改用图片模式。\n"
+                    "若 OneBot(napcat) 与 AstrBot 分离部署（不同容器/主机），"
+                    "请在 AstrBot 配置项 callback_api_base 填写 napcat 可访问到的地址后重试。"
+                )
+                async for result in self._render_rank_as_image(
+                    event, filtered_data, group_info, title, current_user_id, config, llm_token_usage, titles_map
+                ):
+                    yield result
+                return
+
+        # PDF 生成失败：降级到图片模式（内部再降级 t2i/文字）
+        yield event.plain_result("⚠️ PDF 生成失败，已切换为图片/文字模式")
+        async for result in self._render_rank_as_image(
+            event, filtered_data, group_info, title, current_user_id, config, llm_token_usage, titles_map
+        ):
+            yield result
+
+    def _build_pdf_filename(self, title: str) -> str:
+        """把排行榜标题清洗成合法的 PDF 文件名，并追加日期后缀
+
+        例：'总发言排行榜' → '总发言排行榜_20260822.pdf'
+            '[2026年8月1日]发言榜单' → '2026年8月1日发言榜单_20260822.pdf'
+        """
+        safe_title = _PDF_FILENAME_INVALID_CHARS.sub("", str(title or "")).strip().strip("_")
+        if not safe_title:
+            safe_title = "发言排行榜"
+        date_suffix = datetime.now().strftime("%Y%m%d")
+        return f"{safe_title}_{date_suffix}.pdf"
+
     async def _try_playwright_render(self, users_for_image, group_info, title, current_user_id, llm_token_usage, titles_map):
         """尝试 playwright 渲染，成功返回路径，失败返回 None"""
         try:
@@ -474,34 +726,32 @@ class RankingMixin:
             html_content = await self.image_generator._generate_html(
                 users_for_image, group_info, title, current_user_id, llm_token_usage, titles_map
             )
-            target_width = self._get_t2i_target_width(html_content)
-            t2i_html = self._prepare_t2i_html(html_content, target_width)
-
-            for options in self._t2i_render_options():
-                try:
-                    render_result = await self.html_render(
-                        t2i_html,
-                        {},
-                        return_url=False,
-                        options=options,
-                    )
-                    image_path = self._store_t2i_render_result(
-                        render_result,
-                        target_width,
-                    )
-                    if image_path:
-                        return image_path
-                    self.logger.warning(
-                        f"t2i 返回了无效图片，尝试下一渲染策略: {options}"
-                    )
-                except Exception as e:
-                    self.logger.warning(
-                        f"t2i 渲染策略失败: {type(e).__name__}: {e}"
-                    )
-            return None
+            if not html_content:
+                return None
+            return await self._render_html_via_t2i(
+                html_content, self._get_t2i_target_width(html_content)
+            )
         except Exception as e:
             self.logger.warning(f"t2i 渲染失败: {e}")
             return None
+
+    async def _render_html_via_t2i(self, html_content: str, target_width: int) -> Optional[str]:
+        t2i_html = self._prepare_t2i_html(html_content, target_width)
+        for options in self._t2i_render_options():
+            try:
+                render_result = await self.html_render(
+                    "{{ content | safe }}",
+                    {"content": t2i_html},
+                    return_url=False,
+                    options=options,
+                )
+                image_path = self._store_t2i_render_result(render_result, target_width)
+                if image_path:
+                    return image_path
+                self.logger.warning(f"t2i 返回了无效图片，尝试下一渲染策略: {options}")
+            except Exception as e:
+                self.logger.warning(f"t2i 渲染策略失败: {type(e).__name__}: {e}")
+        return None
 
     @staticmethod
     def _t2i_render_options() -> List[Dict[str, Any]]:
@@ -872,6 +1122,8 @@ class RankingMixin:
         for i, (user, user_messages) in enumerate(top_users):
             # 使用时间段内的发言数计算百分比
             percentage = ((user_messages / total_messages) * 100) if total_messages > 0 else 0
-            msg.append(f"第{i + 1}名:{user.nickname}·{user_messages}次(占比{percentage:.2f}%)\n")
+            trend_label = getattr(user, 'display_trend_label', None)
+            trend_suffix = f" {trend_label}" if trend_label else ""
+            msg.append(f"第{i + 1}名:{user.nickname}·{user_messages}次(占比{percentage:.2f}%){trend_suffix}\n")
 
         return ''.join(msg)

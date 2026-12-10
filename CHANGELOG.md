@@ -1,5 +1,66 @@
 # 更新日志
 
+## v2.2.7 (2026-11-26)
+
+### 🐛 Bug 修复
+
+- **查看发言**现在遵循 `render_mode`。选择 `t2i` 时优先使用 AstrBot 文转图，失败后尝试 Playwright。选择 `text` 或两种图片渲染均失败时，返回文字统计。[#63](https://github.com/xiaoruange39/astrbot_plugin_message_stats/issues/63)
+
+### 🔧 平台适配
+
+- **QQ 官方 Bot**（`qq_official` / `qq_official_webhook`）优先使用群消息作者的 `member_nickname` 和 `avatar`，并随发言统计保存。群昵称按群缓存，旧事件缺少头像时沿用已保存的头像。[QQ 开放平台更新日志](https://bot.qq.com/wiki/develop/api-v2/changelog.html#_20261116)
+
+## v2.2.6 (2026-10-28)
+
+### 🐛 Bug 修复
+- **Web 字体上传失败**：补齐字体文件名清理所需的 `re` 模块导入，避免上传时出现 `NameError: name 're' is not defined`
+- **QQ 官方 Bot @ 标签显示为纯文本**：“查看发言”在官方 Bot 平台改为直接发送结果，避免框架的引用/@ 装饰将 `<qqbot-at-user ... />` 作为纯文本附加到图片消息
+- **查看发言命令未终止事件**：补充命令结果后的事件终止处理，防止继续进入默认 LLM 或其他回复流程
+
+## v2.2.5 (2026-09-20)
+
+### ✨ 新功能
+- **排行榜跨周期趋势**：周期榜支持显示相比昨天、上周、上月、去年等上一周期的发言数变化和名次变化；新上榜成员显示“相比上一周期新上榜”
+- **总榜近期活跃趋势**：总榜支持显示近期趋势上升、下降或平稳，统计天数可配置（默认近 7 天）
+- **趋势显示开关**：新增 `rank_trend_enabled` 配置，可一键开启或关闭排行榜趋势信息
+
+### 🎨 界面改进
+- 趋势文案从单独的箭头和百分比改为语义化文本，例如“相比昨天下降17% · 名次上升2位”
+- 趋势信息移动到昵称和最近发言信息区域，避免右侧统计栏拥挤和文字断行
+- 文字、图片、PDF 及各排行榜主题统一显示趋势信息
+
+### 🐛 Bug 修复
+- **定时推送缺少趋势文案**：定时/手动推送路径现在也会显示周期对比和总榜近期趋势；今日榜无数据回退到昨日榜时，比较基准同步改为前天
+
+## v2.2.4 (2026-09-08)
+
+### ✨ 新功能
+- **QQ 官方 Bot 群名称支持**：`qq_official` / `qq_official_webhook` 平台的排行榜、里程碑卡片和 Web 面板不再显示 `群{openid}`，改为真实群名。官方群消息负载只带 `group_openid`、不带群名，插件改为反查官方 OpenAPI `/v2/groups/{group_openid}/info`（实现参考 astrbot_plugin_qqadmin_official）
+
+### 🔧 技术改进
+- `utils/qq_official_helper.py` 新增 `fetch_official_group_name()`：借 botpy 的 `Route` + 适配器 client 已鉴权的 HTTP 客户端发请求；`client.api` 在调用时才读，避免 webhook 适配器登录后替换 `client.api`/`client.http` 导致拿到未鉴权的旧实例
+- 查询结果带 TTL 缓存（命中 1 小时）与失败退避（网络/服务端故障 5 分钟；权限被拒或未装 botpy 24 小时），并对同群并发查询加锁，避免每条消息都打一次请求
+- 群名查询位于消息处理路径上，单独设 5 秒超时，不沿用 webhook 适配器 `BotHttp` 自带的 300 秒超时
+- 只对形如官方群 openid 的 ID 发起查询，频道消息（`group_id` 是数字 `channel_id`）直接跳过
+- `_cache_group_name()` 改为返回解析出的群名，记录发言时一并写入群数据文件；`_get_group_name()` 在 PlatformHelper 取不到时补一次官方 OpenAPI 查询，覆盖定时推送/里程碑自动推送这类无事件对象的场景
+- 新增 `tests/test_qq_official_group_name.py`（7 个用例），覆盖缓存命中、失败退避分级、并发合并请求、无事件对象时经 `Context` 找官方 client，以及频道 ID 与非官方平台跳过
+
+> ⚠️ **需要开通群管理 API**：`/v2/groups/*` 属于 QQ 开放平台的进阶能力，未为 bot 开通时该接口会返回权限错误，群名仍回退为默认显示（插件会按 24 小时退避，不会反复请求）。
+
+## v2.2.3 (2026-08-22)
+
+### ✨ 新功能
+- **排行榜导出 PDF**：新增 `pdf` 渲染方式，在插件配置页把「图片渲染方式」设为 `pdf` 后，所有手动排行榜命令（发言榜/今日发言榜/自定义日期榜等）改为发送 PDF 文件；PDF 由排行榜 HTML 直接渲染，外观（主题/字体/头像/头衔/背景渐变）与图片版完全一致，为单页长图式矢量 PDF，显示人数沿用 `rand` 配置
+- **自动降级**：PDF 生成失败、或平台发送 PDF 文件失败时，自动降级到图片模式（内部再走 playwright→t2i→文字 的完整降级链），并给出提示
+
+### 🔧 技术改进
+- `ImageGenerator` 新增 `generate_rank_pdf()`，复用 `_generate_html()` 的同一份 HTML，用无头 Chromium 的 `page.pdf()` 渲染（`emulate_media("screen")` 保证外观一致、`print_background=True` 保留背景渐变、去页边距）
+- `RankingMixin` 新增 `_render_rank_as_pdf()` 渲染分支，用框架 `File` 组件发送 PDF，文件名按标题清洗并追加日期（如 `总发言排行榜_20260822.pdf`），临时文件延迟清理
+- PDF 改为 `await event.send()` 主动发送并捕获平台异常：OneBot(napcat) 与 AstrBot 分离部署（不同容器）时，File 会被转成本地路径交给 napcat 导致 `retcode 1200 路径不存在`，此时自动降级为图片并提示配置 `callback_api_base`
+- 定时推送路径不受影响，仍发送图片
+
+> ⚠️ **OneBot 分离部署提示**：若 napcat/Lagrange 等 OneBot 实现与 AstrBot 运行在不同容器或主机，PDF 文件需要 AstrBot 配置 `callback_api_base`（填 OneBot 端能访问到的 AstrBot 地址）才能下发——框架会把本地文件注册成 http 链接交给 OneBot 下载。未配置时插件会自动改发图片。图片模式因走 base64 不受此限制。
+
 ## v2.2.2 (2026-08-08)
 
 ### ✨ 新功能

@@ -15,6 +15,7 @@ from .exception_handlers import (
 )
 from .models import GroupInfo, UserData
 from .platform_helper import PlatformHelper
+from .qq_official_helper import fetch_official_group_name, is_official_platform, resolve_official_nickname
 from .validators import Validators
 from .group_id_utils import extract_numeric_group_id, is_placeholder_group_name, normalize_group_id
 
@@ -184,6 +185,9 @@ class StatsMixin:
         Args:
             event: 消息事件对象（可为 None，此时尝试从 context 获取 API 客户端）
             group_id: 群组ID
+
+        Returns:
+            解析出的群名称，取不到时返回 None
         """
         try:
             group_id_str = str(group_id)
@@ -191,10 +195,17 @@ class StatsMixin:
             if not group_name:
                 group_name = extract_group_name_from_event(event)
 
-            self._remember_group_name(group_id_str, group_name)
+            if not group_name:
+                # QQ 官方 Bot：群消息负载不带群名，只能反查官方 OpenAPI（内部带缓存）
+                group_name = await fetch_official_group_name(
+                    group_id_str, event=event, context=self.context
+                )
+
+            return self._remember_group_name(group_id_str, group_name)
 
         except (AttributeError, KeyError, TypeError, RuntimeError) as e:
             self.logger.debug(f"缓存群组名称失败: {e}")
+            return None
 
     async def _collect_group_unified_msg_origins(self):
         """收集所有群组的unified_msg_origin（从缓存中获取）"""
@@ -289,7 +300,11 @@ class StatsMixin:
         except Exception:
             return False
 
-    async def _record_message_stats(self, group_id: str, user_id: str, nickname: str, group_name: Optional[str] = None, avatar_url: Optional[str] = None, is_sticker: bool = False):
+    async def _record_message_stats(
+        self, group_id: str, user_id: str, nickname: str,
+        group_name: Optional[str] = None, avatar_url: Optional[str] = None,
+        is_sticker: bool = False, *, fallback_avatar_url: Optional[str] = None,
+    ):
         """记录消息统计
 
         内部方法,用于记录群成员的消息统计数据.会自动验证输入参数并更新数据.
@@ -328,7 +343,10 @@ class StatsMixin:
             group_id, user_id, nickname = validated_data
 
             # 步骤3: 处理消息统计和记录
-            await self._process_message_stats(group_id, user_id, nickname, group_name, avatar_url, is_sticker)
+            await self._process_message_stats(
+                group_id, user_id, nickname, group_name, avatar_url, is_sticker,
+                fallback_avatar_url=fallback_avatar_url,
+            )
 
         except Exception as e:
             self.logger.error(f"记录消息统计失败({type(e).__name__}): {e}", exc_info=True)
@@ -358,7 +376,11 @@ class StatsMixin:
 
         return group_id, user_id, nickname
 
-    async def _process_message_stats(self, group_id: str, user_id: str, nickname: str, group_name: Optional[str] = None, avatar_url: Optional[str] = None, is_sticker: bool = False):
+    async def _process_message_stats(
+        self, group_id: str, user_id: str, nickname: str,
+        group_name: Optional[str] = None, avatar_url: Optional[str] = None,
+        is_sticker: bool = False, *, fallback_avatar_url: Optional[str] = None,
+    ):
         """处理消息统计和记录
 
         执行实际的消息统计更新操作，并记录结果日志。
@@ -381,6 +403,7 @@ class StatsMixin:
             group_name=group_name,
             avatar_url=avatar_url,
             is_sticker=is_sticker,
+            fallback_avatar_url=fallback_avatar_url,
         )
 
         if success:
@@ -557,6 +580,11 @@ class StatsMixin:
         local_nickname: Optional[str] = None,
     ) -> str:
         """获取用户的群昵称（委托给 MemberCacheManager）"""
+        if is_official_platform(event):
+            nickname = resolve_official_nickname(event, str(group_id), str(user_id))
+            if nickname:
+                return nickname
+
         allow_event_sender_fallback = False
         try:
             sender_id = event.get_sender_id() if event is not None else None
@@ -653,6 +681,14 @@ class StatsMixin:
                 numeric_group_id = extract_numeric_group_id(group_id_str)
                 if numeric_group_id and numeric_group_id != group_id_str:
                     group_name = await helper.get_group_name(numeric_group_id)
+            remembered_group_name = self._remember_group_name(group_id_str, group_name)
+            if remembered_group_name:
+                return remembered_group_name
+
+            # QQ 官方 Bot 没有 OneBot 那套 get_group_info，改走官方 OpenAPI
+            group_name = await fetch_official_group_name(
+                group_id_str, event=event, context=self.context
+            )
             remembered_group_name = self._remember_group_name(group_id_str, group_name)
             if remembered_group_name:
                 return remembered_group_name

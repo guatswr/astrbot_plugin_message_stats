@@ -3,6 +3,8 @@
 负责将HTML模板转换为排行榜图片
 """
 
+from __future__ import annotations
+
 import asyncio
 import aiofiles
 from pathlib import Path
@@ -51,7 +53,7 @@ try:
     PLAYWRIGHT_AVAILABLE = True
 except ImportError:
     PLAYWRIGHT_AVAILABLE = False
-    astrbot_logger.warning("Playwright未安装，图片生成功能将不可用")
+    astrbot_logger.warning("Playwright未安装，本地浏览器渲染不可用")
 
 from .models import UserData, GroupInfo, PluginConfig
 from .exception_handlers import safe_generation, safe_file_operation
@@ -527,16 +529,9 @@ class ImageGenerator:
         只初始化Jinja2模板环境，不启动浏览器。
         浏览器将在首次生成图片时按需启动（懒加载）。
         
-        Raises:
-            ImageGenerationError: 当Playwright未安装时抛出
-            
         Returns:
-            None: 无返回值
+            None: 无返回值，初始化结果通过日志输出
         """
-        if not PLAYWRIGHT_AVAILABLE:
-            self.logger.error("Playwright未安装，图片生成功能将不可用")
-            raise ImageGenerationError("Playwright未安装，无法生成图片")
-        
         try:
             self.logger.info("开始初始化图片生成器（轻量模式）...")
             
@@ -616,6 +611,9 @@ class ImageGenerator:
         然后增加活跃任务计数器。
         如果 Chromium 浏览器未安装，自动尝试安装后重试。
         """
+        if not PLAYWRIGHT_AVAILABLE:
+            raise ImageGenerationError("Playwright未安装，无法启动本地浏览器")
+
         async with self._browser_lock:
             self._active_tasks += 1
             if self.browser:
@@ -919,76 +917,161 @@ class ImageGenerator:
                     self.logger.debug(f"已清理失败的临时文件: {temp_path}")
                 except Exception as e:
                     self.logger.warning(f"清理临时文件失败: {e}")
-    
-    @safe_generation(default_return=None)
-    async def generate_personal_stats_image(self, data: dict, group_info: GroupInfo) -> str:
-        """生成个人资料卡片图片
-        
+
+    async def generate_rank_pdf(self,
+                                users: List[UserData],
+                                group_info: GroupInfo,
+                                title: str,
+                                current_user_id: Optional[str] = None,
+                                llm_token_usage: Dict[str, int] = None,
+                                titles_map: Optional[Dict[str, str]] = None) -> str:
+        """生成排行榜 PDF（复用图片版 HTML，用 Chromium page.pdf() 渲染矢量 PDF）
+
+        与 generate_rank_image 共用同一份 HTML，外观完全一致，区别仅在于输出为
+        单页长图式 PDF 文件而非 PNG 截图。page.pdf() 仅在无头 Chromium 下可用，
+        本项目 _try_launch_browser 已固定 headless=True，满足要求。
+
         Args:
-            data: 用户数据字典
+            users: 用户数据列表（已按发言数降序排列）
             group_info: 群组信息
-            
+            title: 排行榜标题
+            current_user_id: 当前用户ID，用于高亮显示
+            llm_token_usage: LLM token使用统计
+            titles_map: 用户ID到头衔的映射字典 {user_id: title}
+
         Returns:
-            str: 生成的图片路径，失败时返回None
+            str: 生成的临时 PDF 路径
+
+        Raises:
+            ImageGenerationError: PDF 生成失败时抛出（供上层降级到图片/文字）
         """
+        # 每次生成时重新检查主题（支持自动主题切换实时生效）
+        self._update_template_path()
+
         # 按需启动浏览器
         await self._ensure_browser()
-        
+
+        temp_path = None
+        page = None
+        success = False
+
+        try:
+            # 创建局部页面变量，防止并发时互相覆盖（开启两倍高清渲染，PDF 会忽略但保持布局测量一致）
+            page = await self.browser.new_page(device_scale_factor=2)
+
+            # 设置视口
+            await page.set_viewport_size({"width": self.width, "height": self.viewport_height})
+
+            # 生成与图片版完全相同的 HTML（显式传入头衔映射）
+            html_content = await self._generate_html(users, group_info, title, current_user_id, llm_token_usage, titles_map)
+
+            # 设置页面内容（使用 load 而非 networkidle，避免外部资源加载超时）
+            await page.set_content(html_content, wait_until="load")
+            await self._apply_custom_font(page)
+            await self._wait_for_assets(page)
+
+            # 强制使用屏幕媒体，避免触发 @media print 改变外观，保证与截图一致
+            await page.emulate_media(media="screen")
+
+            # 动态测量内容宽高，保证 PDF 尺寸与截图版一致（复用 generate_rank_image 的测量逻辑）
+            body_height = await page.evaluate("document.body.scrollHeight")
+            body_width = await page.evaluate("document.querySelector('.container') ? document.querySelector('.container').offsetWidth + 100 : document.body.scrollWidth")
+
+            # 生成临时文件路径
+            temp_filename = f"rank_pdf_{uuid.uuid4().hex}.pdf"
+            temp_path = Path(tempfile.gettempdir()) / temp_filename
+
+            # 单页长 PDF：显式指定画布宽高、保留背景渐变、去除页边距
+            await page.pdf(
+                path=str(temp_path),
+                width=f"{body_width}px",
+                height=f"{body_height}px",
+                print_background=True,
+                margin={"top": "0", "bottom": "0", "left": "0", "right": "0"},
+            )
+
+            success = True
+            return str(temp_path)
+
+        except FileNotFoundError as e:
+            self.logger.error(f"临时文件或资源未找到: {e}")
+            raise ImageGenerationError(f"文件资源未找到: {e}")
+        except PermissionError as e:
+            self.logger.error(f"权限错误: {e}")
+            raise ImageGenerationError(f"权限不足: {e}")
+        except TimeoutError as e:
+            self.logger.error(f"浏览器操作超时: {e}")
+            raise ImageGenerationError(f"操作超时: {e}")
+        except ImageGenerationError:
+            # 直接透传，避免被下面的通用分支重新包装
+            raise
+        except Exception as e:
+            # PDF 渲染可能抛出 Playwright 原生异常（非 RuntimeError 子类），统一包装为
+            # ImageGenerationError，确保上层能可靠降级到图片/文字
+            self.logger.error(f"生成排行榜 PDF 失败: {e}")
+            self.logger.error(f"详细错误: {traceback.format_exc()}")
+            raise ImageGenerationError(f"生成 PDF 失败: {e}")
+
+        finally:
+            # 清理资源
+            if page:
+                try:
+                    await page.close()
+                except Exception as e:
+                    self.logger.warning(f"关闭页面时发生错误: {e}")
+
+            # 生成完毕后关闭浏览器释放内存
+            await self._close_browser()
+
+            # 清理临时文件：如果生成失败，删除已创建的临时文件避免积累
+            if not success and temp_path and temp_path.exists():
+                try:
+                    os.unlink(str(temp_path))
+                    self.logger.debug(f"已清理失败的临时 PDF 文件: {temp_path}")
+                except Exception as e:
+                    self.logger.warning(f"清理临时 PDF 文件失败: {e}")
+
+    PERSONAL_STATS_WIDTH = 480
+
+    @safe_generation(default_return=None)
+    async def build_personal_stats_html(self, data: dict) -> Optional[str]:
+        """构建个人发言统计卡片的 HTML。"""
+        theme = self._resolve_current_theme()
+        template_file = {
+            'cartoon_light': 'personal_stats_cartoon_light.html',
+            'cartoon_dark': 'personal_stats_cartoon_dark.html',
+        }.get(theme, 'personal_stats.html')
+        template_path = self._templates_dir / template_file
+        if not template_path.is_file():
+            self.logger.warning(f"个人卡片模板文件不存在: {template_path}")
+            return None
+        if not self.jinja_env:
+            self.logger.warning("Jinja2 不可用，无法渲染个人卡片模板")
+            return None
+
+        template_data = {
+            **data,
+            'is_dark': theme.endswith('_dark'),
+            'custom_font_css': self._get_custom_font_css(),
+            'current_time': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        async with aiofiles.open(template_path, 'r', encoding='utf-8') as f:
+            template_content = await f.read()
+        return self.jinja_env.from_string(template_content).render(data=template_data)
+
+    @safe_generation(default_return=None)
+    async def generate_personal_stats_image(self, html_content: str) -> Optional[str]:
+        """用本地浏览器渲染个人发言统计卡片。"""
+        await self._ensure_browser()
+
         page = None
         temp_path = None
         success = False
         try:
-            # 个人卡片使用 480 宽
+            width = self.PERSONAL_STATS_WIDTH
             page = await self.browser.new_page(device_scale_factor=2)
-            await page.set_viewport_size({"width": 480, "height": self.viewport_height})
-            
-            # 检测当前主题并选择对应模板
-            theme = getattr(self.config, 'theme', 'default')
-            auto_switch = getattr(self.config, 'auto_theme_switch', False)
-            if auto_switch:
-                theme = self._get_auto_theme(theme)
-            is_dark = theme.endswith('_dark')
-            
-            # 根据主题选择个人面板模板
-            personal_template_map = {
-                'default': 'personal_stats.html',
-                'cartoon_light': 'personal_stats_cartoon_light.html',
-                'cartoon_dark': 'personal_stats_cartoon_dark.html',
-                'liquid_glass': 'personal_stats.html',
-                'liquid_glass_dark': 'personal_stats.html',
-            }
-            template_file = personal_template_map.get(theme, 'personal_stats.html')
-            template_path = self._templates_dir / template_file
-            if not os.path.exists(template_path):
-                self.logger.warning(f"个人卡片模板文件不存在: {template_path}")
-                return None
-            data['is_dark'] = is_dark
-            data['custom_font_css'] = self._get_custom_font_css()
-            data['current_time'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            
-            # 异步读取模板文件（与里程碑模板渲染方式一致，避免 Jinja2 缺少 FileSystemLoader 的问题）
-            async with aiofiles.open(template_path, 'r', encoding='utf-8') as f:
-                template_content = await f.read()
-            if JINJA2_AVAILABLE and self.jinja_env:
-                template_obj = self.jinja_env.from_string(template_content)
-                html_content = template_obj.render(data=data)
-            else:
-                html_content = template_content
-                # 简易替换 Jinja2 占位符
-                import re
-                def replace_placeholder(m):
-                    key = m.group(1).strip()
-                    keys = key.split('.')
-                    val = data
-                    for k in keys:
-                        if isinstance(val, dict):
-                            val = val.get(k, "")
-                        else:
-                            val = ""
-                            break
-                    return str(val)
-                html_content = re.sub(r'\{\{[^}]+\}\}', replace_placeholder, html_content)
-            
+            await page.set_viewport_size({"width": width, "height": self.viewport_height})
+
             # 将HTML内容设置到页面
             await page.set_content(html_content, wait_until='networkidle')
             await self._apply_custom_font(page)
@@ -996,7 +1079,7 @@ class ImageGenerator:
 
             # 动态调整高度以适应内容，但不小于最小高度
             height = await page.evaluate("() => document.getElementById('inspect-root') ? document.getElementById('inspect-root').offsetHeight : document.body.scrollHeight")
-            await page.set_viewport_size({"width": 480, "height": int(height)})
+            await page.set_viewport_size({"width": width, "height": int(height)})
             
             # 生成临时文件路径
             fd, temp_path = tempfile.mkstemp(suffix='.png', prefix='personal_stats_')
@@ -1021,6 +1104,7 @@ class ImageGenerator:
                     await page.close()
                 except Exception as e:
                     self.logger.debug(f"关闭页面失败: {e}")
+            await self._close_browser()
             if not success and temp_path and os.path.exists(temp_path):
                 try:
                     os.unlink(temp_path)
@@ -1415,6 +1499,8 @@ class ImageGenerator:
                 'avatar_url': self._get_avatar_url(user, user.nickname, self._current_group_info),
                 'total': user_messages,
                 'percentage': (user_messages / total_messages * 100) if total_messages > 0 else 0,
+                'trend_label': getattr(user, 'display_trend_label', None),
+                'trend_type': getattr(user, 'display_trend_type', None),
                 'fill_ratio': (user_messages / max_messages * 100) if max_messages > 0 else 0,
                 'last_date': user.last_date or "未知",
                 'is_current_user': is_current_user,
@@ -1435,6 +1521,8 @@ class ImageGenerator:
                     'avatar_url': self._get_avatar_url(current_user_data, current_user_data.nickname, self._current_group_info),
                     'total': current_user_messages,
                     'percentage': (current_user_messages / total_messages * 100) if total_messages > 0 else 0,
+                    'trend_label': getattr(current_user_data, 'display_trend_label', None),
+                    'trend_type': getattr(current_user_data, 'display_trend_type', None),
                     'last_date': current_user_data.last_date or "未知",
                     'is_current_user': True,
                     'is_separator': True,
@@ -1623,6 +1711,14 @@ class ImageGenerator:
         safe_nickname = html.escape(safe_content['nickname'])
         safe_avatar_url = html.escape(safe_content['avatar_url'])
         safe_last_date = html.escape(safe_content['last_date'])
+        safe_trend_label = html.escape(str(item_data.get('trend_label') or ""))
+        safe_trend_type = html.escape(str(item_data.get('trend_type') or "flat"))
+        trend_color = {
+            "up": "#16A34A",
+            "new": "#16A34A",
+            "down": "#DC2626",
+            "flat": "#6B7280",
+        }.get(item_data.get("trend_type"), "#6B7280")
         safe_separator_style = html.escape(styles['separator'])
         safe_rank_color = html.escape(styles['rank_color'])
         safe_avatar_border = html.escape(styles['avatar_border'])
@@ -1647,6 +1743,7 @@ class ImageGenerator:
             '        <div class="name-date">',
             f'            <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;"><span class="nickname" style="font-size:24px;font-weight:600;color:#1F2937;line-height:1.3;">{safe_nickname}</span>{user_title_html}</div>',
             f'            <div class="date" style="color:#6B7280;font-size:15px;">最近发言: {safe_last_date}</div>',
+            f'            <div class="trend-badge trend-{safe_trend_type}" style="color:{trend_color};font-size:12px;font-weight:700;margin-top:3px;max-width:100%;line-height:1.35;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{safe_trend_label}</div>' if safe_trend_label else '',
             '        </div>',
             '        <div class="stats">',
             f'            <div class="count">{item_data["total"]} 次</div>',
@@ -2492,4 +2589,3 @@ class ImageGenerator:
             self.logger.warning(f"加载用户条目宏模板失败: {e}")
         
         return None
-

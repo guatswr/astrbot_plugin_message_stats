@@ -53,12 +53,29 @@
       "step": 1
     }
   },
+  "rank_trend_enabled": {
+    "type": "bool",
+    "description": "显示排行榜趋势",
+    "hint": "开启后显示周期榜环比涨跌、名次变化，以及总榜近期活跃趋势",
+    "default": true
+  },
+  "rank_trend_days": {
+    "type": "int",
+    "description": "总榜趋势统计天数",
+    "hint": "总发言排行榜用于判断近期活跃趋势的天数，默认近7天",
+    "default": 7,
+    "slider": {
+      "min": 2,
+      "max": 30,
+      "step": 1
+    }
+  },
   "render_mode": {
     "type": "string",
     "description": "图片渲染方式",
-    "hint": "playwright：本地 Chromium 渲染，失败自动尝试 t2i → 均失败则降级为纯文字。t2i：使用 AstrBot 文转图服务，失败自动尝试 playwright → 均失败则降级为纯文字。text：纯文字输出",
+    "hint": "playwright：本地 Chromium 渲染，失败自动尝试 t2i → 均失败则降级为纯文字。t2i：使用 AstrBot 文转图服务，失败自动尝试 playwright → 均失败则降级为纯文字。text：纯文字输出。pdf：本地 Chromium 把排行榜渲染成 PDF 文件发送，外观与图片一致，生成失败自动降级为图片/文字",
     "default": "playwright",
-    "options": ["playwright", "t2i", "text"]
+    "options": ["playwright", "t2i", "text", "pdf"]
   },
   "timer_tasks": {
     "type": "template_list",

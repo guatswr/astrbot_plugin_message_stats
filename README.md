@@ -112,7 +112,9 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 | `theme_switch_light_time` | string | `06:00` | 浅色主题开始时间，格式 HH:MM |
 | `theme_switch_dark_time` | string | `18:00` | 深色主题开始时间，格式 HH:MM |
 | `rand` | int | `20` | 排行榜显示人数（1-100） |
-| `render_mode` | string | `playwright` | 排行榜图片渲染方式：`playwright`（本地 Chromium）、`t2i`（AstrBot 文转图服务）、`text`（纯文字）。图片模式下两种方式自动互相降级，均失败回退文字模式 |
+| `rank_trend_enabled` | bool | `true` | 是否显示排行榜跨周期涨跌、名次变化和总榜近期趋势 |
+| `rank_trend_days` | int | `7` | 总榜近期趋势统计天数（2-30） |
+| `render_mode` | string | `playwright` | 排行榜渲染方式：`playwright`（本地 Chromium 图片）、`t2i`（AstrBot 文转图服务）、`text`（纯文字）、`pdf`（本地 Chromium 导出 PDF 文件，外观与图片一致）。图片模式下 playwright/t2i 自动互相降级，均失败回退文字；pdf 生成失败自动降级为图片/文字 |
 | `detailed_logging_enabled` | bool | `true` | 是否开启详细日志记录 |
 | `timer_enabled` | bool | `false` | 是否启用定时推送排行榜功能 |
 | `timer_push_time` | string | `09:00` | 定时推送时间（支持 HH:MM 或 cron 格式） |
@@ -135,6 +137,16 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 1. 通过AstrBot Web面板配置（推荐）
 2. 通过命令配置
 3. 编辑配置文件：`data/config.json`
+
+### PDF 导出与跨容器部署
+
+把「图片渲染方式」(`render_mode`) 设为 `pdf` 后，排行榜命令会发送与图片外观一致的 PDF 文件。
+
+⚠️ **Docker/分离部署注意**：若 OneBot 实现（napcat / Lagrange 等）与 AstrBot 运行在**不同容器或主机**上，发送 PDF 文件需要在 **AstrBot 主配置**里设置 `callback_api_base`，填写 OneBot 端能访问到的 AstrBot 地址（例如同一 docker 网络下的 `http://astrbot:6185`，或宿主机 `http://<host-ip>:6185`）。原因：文件消息会把本地路径交给 OneBot 端读取，分处不同容器时 OneBot 读不到 AstrBot 的 `/tmp` 路径（报 `retcode 1200 路径不存在`）；配置 `callback_api_base` 后，AstrBot 会自动把文件注册成 http 链接交给 OneBot 下载。
+
+- 未配置 `callback_api_base` 且发送失败时，插件会**自动改发图片**并给出提示，不会中断。
+- **图片模式**（`playwright`/`t2i`）走 base64，天然跨容器，无需该配置。
+- **QQ 官方 Bot**、Telegram、Discord、飞书等平台直接上传文件字节，不受此限制。
 
 ### 自定义字体
 
@@ -189,85 +201,10 @@ astrbot_plugin_message_stats/
 
 本插件现已支持以下平台：
 - **QQ（OneBot）** - 完整功能支持
+- **QQ 官方 Bot**（`qq_official` / `qq_official_webhook`） - 支持统计、头像与昵称；群名称需为 bot 开通 QQ 开放平台的群管理 API，未开通时回退为默认显示
 - **Telegram** - 完整功能支持
 - **Discord** - 完整功能支持
 - **飞书（Lark/Feishu）** - 完整功能支持
-
-## 📝 更新日志
-
-### v2.2.2 (2026-08-08)
-- ✅ 新增 `#发言榜帮助` 图片帮助菜单，自动适配深浅色主题与自定义字体
-- ✅ 帮助图片按内容哈希缓存，内容无变化时直接复用
-- ✅ 图片渲染不可用时自动回退文字帮助
-
-### v2.1.5 (2026-06-27)
-- ✅ 新增 `render_mode` 渲染方式配置（playwright / t2i / text）
-- ✅ 双向降级链：图片模式下 playwright 和 t2i 自动互相降级
-- ✅ 降级消息提示
-
-### v2.0.6 (2026-05-23)
-- ✅ Pages 面板新增字体上传、选择、删除和恢复默认
-- ✅ Pages 字体选择与 Web 配置 `font_path` 同步
-
-### v2.0.5 (2026-05-23)
-- ✅ 新增自定义字体配置（font_path）
-- ✅ 优化自定义字体渲染稳定性与并发缓存
-
-### v2.0.4 (2026-05-23)
-- ✅ 修复里程碑自动推送群名缺失
-
-### v2.0.3 (2026-05-22)
-- ✅ 新增 #昨日发言榜 命令
-- ✅ 新增 #查看发言 命令（个人专属统计卡片）
-- ✅ 戳一戳计入发言统计
-- ✅ 启动时清理残留临时文件
-
-### v2.0.2 (2026-05-21)
-- ✅ 手绘卡通主题（cartoon_light/cartoon_dark）
-
-### v2.0.1 (2026-05-21)
-- ✅ 修复 #设置发言榜数量 命令报错
-- ✅ 修复 WebUI 排行榜输出模式选项不可选
-
-### v1.9.1 (2026-05-07)
-- ✅ 跨平台真实头像获取
-- ✅ i18n 国际化文件全面优化
-- ✅ 新增 tg_bot_token/dc_bot_token 配置
-- ✅ LLM 头衔持久化
-
-### v1.9.0 (2026-05-05)
-- ✅ 新增插件Pages页面
-- ✅ 新增群组数据删除功能(Pages页面)
-- ✅ 群名称持久化缓存
-- ✅ 多项错误修复
-
-### v1.8.7 (2026-05-04)
-- ✅ LLM 头衔配色大师
-
-### v1.8.2 (2026-05-03)
-- ✅ 优化浏览器资源占用
-- ✅ 修复数据丢失问题
-- ✅ 新增发言里程碑推送
-- ✅ 新增更新日志文档
-
-### v1.7.4 (2026-01-02)
-- ✅ 屏蔽群聊列表配置
-- ✅ 本年/去年发言榜指令
-
-### v1.6.5 (2025-11-24)
-- ✅ 指令别名支持
-- ✅ 昵称同步修复
-- ✅ 屏蔽用户列表配置
-
-### v1.6.0 (2025-11-05)
-- ✅ 完善定时推送
-- ✅ 增强缓存管理
-
-### v1.0 (2025-11-02)
-- ✅ 完整功能发布
-
-### v0.9 (之前版本)
-- 基础消息统计与排行榜
 
 ## 🤝 贡献指南
 
