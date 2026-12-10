@@ -20,30 +20,44 @@ def _load_event_snapshot():
     return module
 
 
-def _stub_astrbot_logger():
-    if "astrbot.api" in sys.modules:
-        return
-    astrbot = sys.modules.get("astrbot") or ModuleType("astrbot")
-    api = ModuleType("astrbot.api")
-    api.logger = SimpleNamespace(
-        debug=lambda *a, **kw: None,
-        info=lambda *a, **kw: None,
-        warning=lambda *a, **kw: None,
-        error=lambda *a, **kw: None,
-    )
-    astrbot.api = api
-    sys.modules.update({"astrbot": astrbot, "astrbot.api": api})
-
-
 def _load_models():
-    _stub_astrbot_logger()
-    spec = importlib.util.spec_from_file_location(
-        "test_models_mod", UTILS_DIR / "models.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(module)
-    return module
+    prev_astrbot = sys.modules.get("astrbot")
+    prev_api = sys.modules.get("astrbot.api")
+    added_stub = False
+    try:
+        try:
+            import astrbot.api  # noqa: F401
+        except ImportError:
+            astrbot = ModuleType("astrbot")
+            api = ModuleType("astrbot.api")
+            api.logger = SimpleNamespace(
+                debug=lambda *a, **kw: None,
+                info=lambda *a, **kw: None,
+                warning=lambda *a, **kw: None,
+                error=lambda *a, **kw: None,
+            )
+            astrbot.api = api
+            sys.modules["astrbot"] = astrbot
+            sys.modules["astrbot.api"] = api
+            added_stub = True
+
+        spec = importlib.util.spec_from_file_location(
+            "test_models_mod", UTILS_DIR / "models.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        if added_stub:
+            if prev_astrbot is None:
+                sys.modules.pop("astrbot", None)
+            else:
+                sys.modules["astrbot"] = prev_astrbot
+            if prev_api is None:
+                sys.modules.pop("astrbot.api", None)
+            else:
+                sys.modules["astrbot.api"] = prev_api
 
 
 event_snapshot = _load_event_snapshot()
